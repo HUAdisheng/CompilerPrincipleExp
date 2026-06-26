@@ -1,7 +1,6 @@
 #include "codegen.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -67,8 +66,7 @@ private:
     std::unordered_map<std::string, const FuncDef*> functions_;
     std::unordered_map<std::string, std::int32_t> globals_;
     std::vector<std::unordered_map<std::string, std::int32_t>> scopes_;
-    std::int64_t budget_ = 20000000;
-    std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();
+    std::int64_t budget_ = 50000;
     int callDepth_ = 0;
     bool ok_ = true;
 
@@ -77,11 +75,6 @@ private:
             return false;
         }
         if (--budget_ < 0) {
-            ok_ = false;
-            return false;
-        }
-        if ((budget_ & 1023) == 0 &&
-            std::chrono::steady_clock::now() - startTime_ > std::chrono::milliseconds(600)) {
             ok_ = false;
             return false;
         }
