@@ -23,6 +23,7 @@ struct Binding {
     Kind kind = Kind::LocalVar;
     int offset = 0;
     std::int32_t constValue = 0;
+    std::string reg;
 };
 
 class CodeGenerator {
@@ -39,7 +40,10 @@ public:
 private:
     struct FunctionLayout {
         std::unordered_map<const Decl*, int> declOffsets;
+        std::unordered_map<const Decl*, std::string> declRegisters;
         std::vector<int> paramOffsets;
+        std::vector<std::string> paramRegisters;
+        std::vector<std::string> savedRegisters;
         int frameSize = 16;
     };
 
@@ -52,7 +56,10 @@ private:
     std::vector<std::unordered_map<std::string, Binding>> scopes_;
     std::vector<std::pair<std::string, std::string>> loopLabels_;
     std::unordered_map<const Decl*, int> currentDeclOffsets_;
+    std::unordered_map<const Decl*, std::string> currentDeclRegisters_;
     std::vector<int> currentParamOffsets_;
+    std::vector<std::string> currentParamRegisters_;
+    std::vector<std::string> currentSavedRegisters_;
     std::string currentExitLabel_;
     int dynamicStackDepth_ = 0;
 
@@ -99,16 +106,41 @@ private:
     FunctionLayout buildFunctionLayout(const FuncDef& function) {
         FunctionLayout layout;
         layout.paramOffsets.reserve(function.params.size());
+        layout.paramRegisters.reserve(function.params.size());
 
         int slotIndex = 0;
+        std::size_t nextRegister = 0;
         for (std::size_t i = 0; i < function.params.size(); ++i) {
             layout.paramOffsets.push_back(offsetForSlot(slotIndex));
+            layout.paramRegisters.push_back(allocateVariableRegister(nextRegister));
             ++slotIndex;
         }
 
-        collectDeclOffsets(*function.body, layout.declOffsets, slotIndex);
-        layout.frameSize = align16(16 + slotIndex * 4);
+        collectDeclOffsets(*function.body, layout.declOffsets, layout.declRegisters,
+                           slotIndex, nextRegister);
+        layout.savedRegisters = usedVariableRegisters(nextRegister);
+        layout.frameSize = align16(16 + slotIndex * 4 +
+                                   static_cast<int>(layout.savedRegisters.size() * 4));
         return layout;
+    }
+
+    std::string allocateVariableRegister(std::size_t& nextRegister) const {
+        if (!options_.enableOpt) {
+            return {};
+        }
+        static const std::vector<std::string> registers = {
+            "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"};
+        if (nextRegister >= registers.size()) {
+            return {};
+        }
+        return registers[nextRegister++];
+    }
+
+    std::vector<std::string> usedVariableRegisters(std::size_t count) const {
+        static const std::vector<std::string> registers = {
+            "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"};
+        count = std::min(count, registers.size());
+        return std::vector<std::string>(registers.begin(), registers.begin() + count);
     }
 
     static int offsetForSlot(int slotIndex) {
@@ -116,39 +148,52 @@ private:
     }
 
     void collectDeclOffsets(const BlockStmt& block, std::unordered_map<const Decl*, int>& offsets,
-                            int& slotIndex) {
+                            std::unordered_map<const Decl*, std::string>& registers,
+                            int& slotIndex, std::size_t& nextRegister) {
         for (const auto& statement : block.statements) {
-            collectStmtOffsets(*statement, offsets, slotIndex);
+            collectStmtOffsets(*statement, offsets, registers, slotIndex, nextRegister);
         }
     }
 
     void collectStmtOffsets(const Stmt& statement,
-                            std::unordered_map<const Decl*, int>& offsets, int& slotIndex) {
+                            std::unordered_map<const Decl*, int>& offsets,
+                            std::unordered_map<const Decl*, std::string>& registers,
+                            int& slotIndex, std::size_t& nextRegister) {
         if (const auto* declStmt = dynamic_cast<const DeclStmt*>(&statement)) {
             offsets.emplace(declStmt->decl.get(), offsetForSlot(slotIndex));
+            if (!declStmt->decl->isConst) {
+                const std::string reg = allocateVariableRegister(nextRegister);
+                if (!reg.empty()) {
+                    registers.emplace(declStmt->decl.get(), reg);
+                }
+            }
             ++slotIndex;
             return;
         }
         if (const auto* block = dynamic_cast<const BlockStmt*>(&statement)) {
-            collectDeclOffsets(*block, offsets, slotIndex);
+            collectDeclOffsets(*block, offsets, registers, slotIndex, nextRegister);
             return;
         }
         if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&statement)) {
-            collectStmtOffsets(*ifStmt->thenBranch, offsets, slotIndex);
+            collectStmtOffsets(*ifStmt->thenBranch, offsets, registers, slotIndex, nextRegister);
             if (ifStmt->elseBranch != nullptr) {
-                collectStmtOffsets(*ifStmt->elseBranch, offsets, slotIndex);
+                collectStmtOffsets(*ifStmt->elseBranch, offsets, registers, slotIndex,
+                                   nextRegister);
             }
             return;
         }
         if (const auto* whileStmt = dynamic_cast<const WhileStmt*>(&statement)) {
-            collectStmtOffsets(*whileStmt->body, offsets, slotIndex);
+            collectStmtOffsets(*whileStmt->body, offsets, registers, slotIndex, nextRegister);
         }
     }
 
     void emitFunction(const FuncDef& function) {
         const auto layout = buildFunctionLayout(function);
         currentDeclOffsets_ = layout.declOffsets;
+        currentDeclRegisters_ = layout.declRegisters;
         currentParamOffsets_ = layout.paramOffsets;
+        currentParamRegisters_ = layout.paramRegisters;
+        currentSavedRegisters_ = layout.savedRegisters;
         currentExitLabel_ = nextLabel(function.name + "_exit");
         dynamicStackDepth_ = 0;
         scopes_.clear();
@@ -158,6 +203,9 @@ private:
         emitLine("    .type " + function.name + ", @function");
         emitLine(function.name + ":");
         emitAdjustSp(-layout.frameSize);
+        for (std::size_t i = 0; i < currentSavedRegisters_.size(); ++i) {
+            emitStoreWord(currentSavedRegisters_[i], static_cast<int>(i * 4), "sp");
+        }
         emitStoreWord("ra", layout.frameSize - 4, "sp");
         emitStoreWord("s0", layout.frameSize - 8, "sp");
         emitAddImmediate("s0", "sp", layout.frameSize);
@@ -165,14 +213,23 @@ private:
         pushScope();
         for (std::size_t i = 0; i < function.params.size(); ++i) {
             const int offset = currentParamOffsets_[i];
+            const std::string& reg = currentParamRegisters_[i];
             if (i < 8) {
-                emitStoreWord("a" + std::to_string(i), offset, "s0");
+                if (!reg.empty()) {
+                    emitMove(reg, "a" + std::to_string(i));
+                } else {
+                    emitStoreWord("a" + std::to_string(i), offset, "s0");
+                }
             } else {
                 emitLoadWord("t0", static_cast<int>((i - 8) * 4), "s0");
-                emitStoreWord("t0", offset, "s0");
+                if (!reg.empty()) {
+                    emitMove(reg, "t0");
+                } else {
+                    emitStoreWord("t0", offset, "s0");
+                }
             }
             scopes_.back().emplace(function.params[i],
-                                   Binding{Binding::Kind::LocalVar, offset, 0});
+                                   Binding{Binding::Kind::LocalVar, offset, 0, reg});
         }
 
         emitBlock(*function.body, false);
@@ -181,6 +238,9 @@ private:
             emitLine("    li a0, 0");
         }
         emitLine(currentExitLabel_ + ":");
+        for (std::size_t i = 0; i < currentSavedRegisters_.size(); ++i) {
+            emitLoadWord(currentSavedRegisters_[i], static_cast<int>(i * 4), "sp");
+        }
         emitLoadWord("ra", layout.frameSize - 4, "sp");
         emitLoadWord("s0", layout.frameSize - 8, "sp");
         emitAdjustSp(layout.frameSize);
@@ -189,7 +249,10 @@ private:
 
         scopes_.clear();
         currentDeclOffsets_.clear();
+        currentDeclRegisters_.clear();
         currentParamOffsets_.clear();
+        currentParamRegisters_.clear();
+        currentSavedRegisters_.clear();
         currentExitLabel_.clear();
     }
 
@@ -260,6 +323,9 @@ private:
 
         if (const auto* assign = dynamic_cast<const AssignStmt*>(&stmt)) {
             if (options_.enableOpt) {
+                if (emitOptimizedSelfAssignment(*assign)) {
+                    return;
+                }
                 std::int32_t value = 0;
                 if (tryEvaluateConstExpr(*assign->value, value)) {
                     emitLoadImmediate("a0", value);
@@ -366,7 +432,7 @@ private:
         if (decl.isConst) {
             const std::int32_t value = evaluateConstExpr(*decl.init);
             scopes_.back().emplace(
-                decl.name, Binding{Binding::Kind::LocalConst, offsetIt->second, value});
+                decl.name, Binding{Binding::Kind::LocalConst, offsetIt->second, value, {}});
             if (!options_.enableOpt) {
                 emitLoadImmediate("a0", value);
                 emitStoreWord("a0", offsetIt->second, "s0");
@@ -374,21 +440,35 @@ private:
             return;
         }
 
+        std::string reg;
+        const auto regIt = currentDeclRegisters_.find(&decl);
+        if (regIt != currentDeclRegisters_.end()) {
+            reg = regIt->second;
+        }
+
         if (options_.enableOpt) {
             std::int32_t value = 0;
             if (tryEvaluateConstExpr(*decl.init, value)) {
                 emitLoadImmediate("a0", value);
-                emitStoreWord("a0", offsetIt->second, "s0");
+                if (!reg.empty()) {
+                    emitMove(reg, "a0");
+                } else {
+                    emitStoreWord("a0", offsetIt->second, "s0");
+                }
                 scopes_.back().emplace(
-                    decl.name, Binding{Binding::Kind::LocalVar, offsetIt->second, 0});
+                    decl.name, Binding{Binding::Kind::LocalVar, offsetIt->second, 0, reg});
                 return;
             }
         }
 
         emitExpr(*decl.init);
-        emitStoreWord("a0", offsetIt->second, "s0");
+        if (!reg.empty()) {
+            emitMove(reg, "a0");
+        } else {
+            emitStoreWord("a0", offsetIt->second, "s0");
+        }
         scopes_.back().emplace(
-            decl.name, Binding{Binding::Kind::LocalVar, offsetIt->second, 0});
+            decl.name, Binding{Binding::Kind::LocalVar, offsetIt->second, 0, reg});
     }
 
     bool tryEvaluateConstExpr(const Expr& expr, std::int32_t& value) const {
@@ -605,6 +685,10 @@ private:
         }
 
         if (const auto* call = dynamic_cast<const CallExpr*>(&expr)) {
+            if (options_.enableOpt && emitOptimizedSimpleCall(*call)) {
+                return;
+            }
+
             const std::size_t stackArgs =
                 call->arguments.size() > 8 ? call->arguments.size() - 8 : 0;
             const int stackArgBytes = static_cast<int>(stackArgs * 4);
@@ -866,6 +950,211 @@ private:
         return false;
     }
 
+    bool emitOptimizedSelfAssignment(const AssignStmt& assign) {
+        const Binding* target = lookupBinding(assign.name);
+        if (target == nullptr || target->kind != Binding::Kind::LocalVar ||
+            target->reg.empty()) {
+            return false;
+        }
+
+        const auto* binary = dynamic_cast<const BinaryExpr*>(assign.value.get());
+        if (binary == nullptr) {
+            return false;
+        }
+
+        const bool lhsIsTarget = isIdentifierNamed(*binary->lhs, assign.name);
+        const bool rhsIsTarget = isIdentifierNamed(*binary->rhs, assign.name);
+
+        if (lhsIsTarget) {
+            return emitSelfAssignmentWithOther(target->reg, binary->op, *binary->rhs, false);
+        }
+
+        if (rhsIsTarget &&
+            (binary->op == BinaryOp::Add || binary->op == BinaryOp::Mul ||
+             binary->op == BinaryOp::Equal || binary->op == BinaryOp::NotEqual)) {
+            return emitSelfAssignmentWithOther(target->reg, binary->op, *binary->lhs, true);
+        }
+
+        return false;
+    }
+
+    bool emitSelfAssignmentWithOther(const std::string& targetReg, BinaryOp op,
+                                     const Expr& otherExpr, bool otherOnLhs) {
+        std::int32_t constant = 0;
+        if (tryEvaluateConstExpr(otherExpr, constant)) {
+            switch (op) {
+                case BinaryOp::Add:
+                    emitAddImmediate(targetReg, targetReg, constant);
+                    return true;
+                case BinaryOp::Sub:
+                    if (!otherOnLhs && constant != std::numeric_limits<std::int32_t>::min()) {
+                        emitAddImmediate(targetReg, targetReg, -constant);
+                        return true;
+                    }
+                    break;
+                case BinaryOp::Mul:
+                    if (constant == 1) {
+                        return true;
+                    }
+                    if (constant == 0) {
+                        emitLoadImmediate(targetReg, 0);
+                        return true;
+                    }
+                    if (constant == -1) {
+                        emitLine("    neg " + targetReg + ", " + targetReg);
+                        return true;
+                    }
+                    emitLoadImmediate("t0", constant);
+                    emitLine("    mul " + targetReg + ", " + targetReg + ", t0");
+                    return true;
+                case BinaryOp::Equal:
+                case BinaryOp::NotEqual:
+                    emitLoadImmediate("t0", constant);
+                    emitLine("    sub t1, " + targetReg + ", t0");
+                    emitLine(std::string("    ") +
+                             (op == BinaryOp::Equal ? "seqz " : "snez ") +
+                             targetReg + ", t1");
+                    return true;
+                default:
+                    break;
+            }
+        }
+
+        if (const std::string otherReg = directReadableRegister(otherExpr); !otherReg.empty()) {
+            switch (op) {
+                case BinaryOp::Add:
+                    emitLine("    add " + targetReg + ", " + targetReg + ", " + otherReg);
+                    return true;
+                case BinaryOp::Sub:
+                    if (otherOnLhs) {
+                        emitLine("    sub " + targetReg + ", " + otherReg + ", " + targetReg);
+                    } else {
+                        emitLine("    sub " + targetReg + ", " + targetReg + ", " + otherReg);
+                    }
+                    return true;
+                case BinaryOp::Mul:
+                    emitLine("    mul " + targetReg + ", " + targetReg + ", " + otherReg);
+                    return true;
+                default:
+                    break;
+            }
+        }
+
+        switch (op) {
+            case BinaryOp::Add:
+                emitExpr(otherExpr);
+                emitLine("    add " + targetReg + ", " + targetReg + ", a0");
+                return true;
+            case BinaryOp::Sub:
+                emitExpr(otherExpr);
+                if (otherOnLhs) {
+                    emitLine("    sub " + targetReg + ", a0, " + targetReg);
+                } else {
+                    emitLine("    sub " + targetReg + ", " + targetReg + ", a0");
+                }
+                return true;
+            case BinaryOp::Mul:
+                emitExpr(otherExpr);
+                emitLine("    mul " + targetReg + ", " + targetReg + ", a0");
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool isIdentifierNamed(const Expr& expr, const std::string& name) const {
+        const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr);
+        return identifier != nullptr && identifier->name == name;
+    }
+
+    std::string directReadableRegister(const Expr& expr) const {
+        const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr);
+        if (identifier == nullptr) {
+            return {};
+        }
+
+        const Binding* binding = lookupBinding(identifier->name);
+        if (binding == nullptr || binding->kind != Binding::Kind::LocalVar) {
+            return {};
+        }
+        return binding->reg;
+    }
+
+    bool emitOptimizedSimpleCall(const CallExpr& call) {
+        if (call.arguments.size() > 8) {
+            return false;
+        }
+
+        for (const auto& argument : call.arguments) {
+            if (!canEmitSimpleExprToRegister(*argument)) {
+                return false;
+            }
+        }
+
+        for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+            emitSimpleExprToRegister(*call.arguments[i], "a" + std::to_string(i));
+        }
+        emitLine("    call " + call.callee);
+        return true;
+    }
+
+    bool canEmitSimpleExprToRegister(const Expr& expr) const {
+        if (dynamic_cast<const IntLiteral*>(&expr) != nullptr) {
+            return true;
+        }
+
+        if (const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr)) {
+            return lookupBinding(identifier->name) != nullptr;
+        }
+
+        std::int32_t ignored = 0;
+        return tryEvaluateConstExpr(expr, ignored);
+    }
+
+    void emitSimpleExprToRegister(const Expr& expr, const std::string& destination) {
+        std::int32_t value = 0;
+        if (tryEvaluateConstExpr(expr, value)) {
+            emitLoadImmediate(destination, value);
+            return;
+        }
+
+        if (const auto* literal = dynamic_cast<const IntLiteral*>(&expr)) {
+            emitLoadImmediate(destination, literal->value);
+            return;
+        }
+
+        const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr);
+        if (identifier == nullptr) {
+            emitExpr(expr);
+            emitMove(destination, "a0");
+            return;
+        }
+
+        const Binding* binding = lookupBinding(identifier->name);
+        if (binding == nullptr) {
+            emitLoadImmediate(destination, 0);
+            return;
+        }
+
+        switch (binding->kind) {
+            case Binding::Kind::LocalVar:
+                if (!binding->reg.empty()) {
+                    emitMove(destination, binding->reg);
+                } else {
+                    emitLoadWord(destination, binding->offset, "s0");
+                }
+                return;
+            case Binding::Kind::LocalConst:
+            case Binding::Kind::GlobalConst:
+                emitLoadImmediate(destination, binding->constValue);
+                return;
+            case Binding::Kind::GlobalVar:
+                emitLine("    la t0, " + identifier->name);
+                emitLine("    lw " + destination + ", 0(t0)");
+                return;
+        }
+    }
+
     void emitBinaryRegOp(BinaryOp op, const std::string& lhsReg, const std::string& rhsReg) {
         switch (op) {
             case BinaryOp::Add:
@@ -936,6 +1225,10 @@ private:
 
         switch (binding->kind) {
             case Binding::Kind::LocalVar:
+                if (!binding->reg.empty()) {
+                    emitMove("a0", binding->reg);
+                    return;
+                }
                 emitLoadWord("a0", binding->offset, "s0");
                 return;
             case Binding::Kind::LocalConst:
@@ -959,6 +1252,10 @@ private:
 
         switch (binding->kind) {
             case Binding::Kind::LocalVar:
+                if (!binding->reg.empty()) {
+                    emitMove(binding->reg, "a0");
+                    return;
+                }
                 emitStoreWord("a0", binding->offset, "s0");
                 return;
             case Binding::Kind::GlobalVar:
