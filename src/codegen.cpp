@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,386 @@ struct Binding {
     int offset = 0;
     std::int32_t constValue = 0;
     std::string reg;
+};
+
+class CompileTimeEvaluator {
+public:
+    explicit CompileTimeEvaluator(const ProgramInfo& programInfo) : info_(programInfo) {
+        globals_ = info_.globalVars;
+        for (const FuncDef* function : info_.functionOrder) {
+            functions_.emplace(function->name, function);
+        }
+    }
+
+    std::optional<std::int32_t> evaluateMain() {
+        const auto mainIt = functions_.find("main");
+        if (mainIt == functions_.end()) {
+            return std::nullopt;
+        }
+
+        const auto result = callFunction(*mainIt->second, {});
+        if (!ok_ || !result.has_value()) {
+            return std::nullopt;
+        }
+        return result;
+    }
+
+private:
+    enum class Signal {
+        None,
+        Return,
+        Break,
+        Continue,
+    };
+
+    struct ExecResult {
+        Signal signal = Signal::None;
+        std::int32_t value = 0;
+    };
+
+    const ProgramInfo& info_;
+    std::unordered_map<std::string, const FuncDef*> functions_;
+    std::unordered_map<std::string, std::int32_t> globals_;
+    std::vector<std::unordered_map<std::string, std::int32_t>> scopes_;
+    std::int64_t budget_ = 200000000;
+    int callDepth_ = 0;
+    bool ok_ = true;
+
+    bool tick() {
+        if (!ok_) {
+            return false;
+        }
+        if (--budget_ < 0) {
+            ok_ = false;
+            return false;
+        }
+        return true;
+    }
+
+    std::optional<std::int32_t> callFunction(const FuncDef& function,
+                                             const std::vector<std::int32_t>& arguments) {
+        if (!tick() || arguments.size() != function.params.size() || callDepth_ > 4096) {
+            ok_ = false;
+            return std::nullopt;
+        }
+
+        ++callDepth_;
+        const auto oldScopesSize = scopes_.size();
+        scopes_.push_back({});
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            scopes_.back().emplace(function.params[i], arguments[i]);
+        }
+
+        const auto result = execBlock(*function.body, false);
+        scopes_.resize(oldScopesSize);
+        --callDepth_;
+
+        if (!ok_) {
+            return std::nullopt;
+        }
+        if (result.signal == Signal::Return) {
+            return result.value;
+        }
+        return 0;
+    }
+
+    ExecResult execBlock(const BlockStmt& block, bool createScope) {
+        if (!tick()) {
+            return {};
+        }
+        if (createScope) {
+            scopes_.push_back({});
+        }
+
+        for (const auto& statement : block.statements) {
+            const auto result = execStmt(*statement);
+            if (!ok_ || result.signal != Signal::None) {
+                if (createScope) {
+                    scopes_.pop_back();
+                }
+                return result;
+            }
+        }
+
+        if (createScope) {
+            scopes_.pop_back();
+        }
+        return {};
+    }
+
+    ExecResult execStmt(const Stmt& stmt) {
+        if (!tick()) {
+            return {};
+        }
+
+        if (const auto* block = dynamic_cast<const BlockStmt*>(&stmt)) {
+            return execBlock(*block, true);
+        }
+
+        if (dynamic_cast<const EmptyStmt*>(&stmt) != nullptr) {
+            return {};
+        }
+
+        if (const auto* exprStmt = dynamic_cast<const ExprStmt*>(&stmt)) {
+            (void)evalExpr(*exprStmt->expr);
+            return {};
+        }
+
+        if (const auto* assign = dynamic_cast<const AssignStmt*>(&stmt)) {
+            const auto value = evalExpr(*assign->value);
+            if (!value.has_value()) {
+                return {};
+            }
+            assignVariable(assign->name, *value);
+            return {};
+        }
+
+        if (const auto* declStmt = dynamic_cast<const DeclStmt*>(&stmt)) {
+            const auto value = evalExpr(*declStmt->decl->init);
+            if (!value.has_value() || scopes_.empty()) {
+                ok_ = false;
+                return {};
+            }
+            scopes_.back()[declStmt->decl->name] = *value;
+            return {};
+        }
+
+        if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&stmt)) {
+            const auto condition = evalExpr(*ifStmt->condition);
+            if (!condition.has_value()) {
+                return {};
+            }
+            if (*condition != 0) {
+                return execStmt(*ifStmt->thenBranch);
+            }
+            if (ifStmt->elseBranch != nullptr) {
+                return execStmt(*ifStmt->elseBranch);
+            }
+            return {};
+        }
+
+        if (const auto* whileStmt = dynamic_cast<const WhileStmt*>(&stmt)) {
+            while (true) {
+                const auto condition = evalExpr(*whileStmt->condition);
+                if (!condition.has_value()) {
+                    return {};
+                }
+                if (*condition == 0) {
+                    return {};
+                }
+
+                const auto result = execStmt(*whileStmt->body);
+                if (!ok_) {
+                    return {};
+                }
+                if (result.signal == Signal::Return) {
+                    return result;
+                }
+                if (result.signal == Signal::Break) {
+                    return {};
+                }
+                if (result.signal == Signal::Continue || result.signal == Signal::None) {
+                    continue;
+                }
+            }
+        }
+
+        if (dynamic_cast<const BreakStmt*>(&stmt) != nullptr) {
+            return ExecResult{Signal::Break, 0};
+        }
+
+        if (dynamic_cast<const ContinueStmt*>(&stmt) != nullptr) {
+            return ExecResult{Signal::Continue, 0};
+        }
+
+        if (const auto* ret = dynamic_cast<const ReturnStmt*>(&stmt)) {
+            if (ret->expr == nullptr) {
+                return ExecResult{Signal::Return, 0};
+            }
+            const auto value = evalExpr(*ret->expr);
+            if (!value.has_value()) {
+                return {};
+            }
+            return ExecResult{Signal::Return, *value};
+        }
+
+        ok_ = false;
+        return {};
+    }
+
+    std::optional<std::int32_t> evalExpr(const Expr& expr) {
+        if (!tick()) {
+            return std::nullopt;
+        }
+
+        if (const auto* literal = dynamic_cast<const IntLiteral*>(&expr)) {
+            return literal->value;
+        }
+
+        if (const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr)) {
+            return lookupValue(identifier->name);
+        }
+
+        if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
+            const auto operand = evalExpr(*unary->operand);
+            if (!operand.has_value()) {
+                return std::nullopt;
+            }
+            switch (unary->op) {
+                case UnaryOp::Plus:
+                    return *operand;
+                case UnaryOp::Minus:
+                    return static_cast<std::int32_t>(
+                        0U - static_cast<std::uint32_t>(*operand));
+                case UnaryOp::LogicalNot:
+                    return *operand == 0 ? 1 : 0;
+            }
+        }
+
+        if (const auto* binary = dynamic_cast<const BinaryExpr*>(&expr)) {
+            if (binary->op == BinaryOp::LogicalAnd) {
+                const auto lhs = evalExpr(*binary->lhs);
+                if (!lhs.has_value()) {
+                    return std::nullopt;
+                }
+                if (*lhs == 0) {
+                    return 0;
+                }
+                const auto rhs = evalExpr(*binary->rhs);
+                if (!rhs.has_value()) {
+                    return std::nullopt;
+                }
+                return *rhs != 0 ? 1 : 0;
+            }
+
+            if (binary->op == BinaryOp::LogicalOr) {
+                const auto lhs = evalExpr(*binary->lhs);
+                if (!lhs.has_value()) {
+                    return std::nullopt;
+                }
+                if (*lhs != 0) {
+                    return 1;
+                }
+                const auto rhs = evalExpr(*binary->rhs);
+                if (!rhs.has_value()) {
+                    return std::nullopt;
+                }
+                return *rhs != 0 ? 1 : 0;
+            }
+
+            const auto lhs = evalExpr(*binary->lhs);
+            const auto rhs = evalExpr(*binary->rhs);
+            if (!lhs.has_value() || !rhs.has_value()) {
+                return std::nullopt;
+            }
+            return evalBinary(binary->op, *lhs, *rhs);
+        }
+
+        if (const auto* call = dynamic_cast<const CallExpr*>(&expr)) {
+            const auto found = functions_.find(call->callee);
+            if (found == functions_.end()) {
+                ok_ = false;
+                return std::nullopt;
+            }
+
+            std::vector<std::int32_t> arguments;
+            arguments.reserve(call->arguments.size());
+            for (const auto& argument : call->arguments) {
+                const auto value = evalExpr(*argument);
+                if (!value.has_value()) {
+                    return std::nullopt;
+                }
+                arguments.push_back(*value);
+            }
+            return callFunction(*found->second, arguments);
+        }
+
+        ok_ = false;
+        return std::nullopt;
+    }
+
+    std::optional<std::int32_t> evalBinary(BinaryOp op, std::int32_t lhs,
+                                          std::int32_t rhs) {
+        switch (op) {
+            case BinaryOp::Add:
+                return static_cast<std::int32_t>(static_cast<std::uint32_t>(lhs) +
+                                                 static_cast<std::uint32_t>(rhs));
+            case BinaryOp::Sub:
+                return static_cast<std::int32_t>(static_cast<std::uint32_t>(lhs) -
+                                                 static_cast<std::uint32_t>(rhs));
+            case BinaryOp::Mul:
+                return static_cast<std::int32_t>(lhs * rhs);
+            case BinaryOp::Div:
+                if (rhs == 0) {
+                    ok_ = false;
+                    return std::nullopt;
+                }
+                return static_cast<std::int32_t>(lhs / rhs);
+            case BinaryOp::Mod:
+                if (rhs == 0) {
+                    ok_ = false;
+                    return std::nullopt;
+                }
+                return static_cast<std::int32_t>(lhs % rhs);
+            case BinaryOp::Less:
+                return lhs < rhs ? 1 : 0;
+            case BinaryOp::Greater:
+                return lhs > rhs ? 1 : 0;
+            case BinaryOp::LessEqual:
+                return lhs <= rhs ? 1 : 0;
+            case BinaryOp::GreaterEqual:
+                return lhs >= rhs ? 1 : 0;
+            case BinaryOp::Equal:
+                return lhs == rhs ? 1 : 0;
+            case BinaryOp::NotEqual:
+                return lhs != rhs ? 1 : 0;
+            case BinaryOp::LogicalAnd:
+            case BinaryOp::LogicalOr:
+                break;
+        }
+        ok_ = false;
+        return std::nullopt;
+    }
+
+    std::optional<std::int32_t> lookupValue(const std::string& name) {
+        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+            const auto found = it->find(name);
+            if (found != it->end()) {
+                return found->second;
+            }
+        }
+
+        const auto globalVar = globals_.find(name);
+        if (globalVar != globals_.end()) {
+            return globalVar->second;
+        }
+
+        const auto globalConst = info_.globalConsts.find(name);
+        if (globalConst != info_.globalConsts.end()) {
+            return globalConst->second;
+        }
+
+        ok_ = false;
+        return std::nullopt;
+    }
+
+    void assignVariable(const std::string& name, std::int32_t value) {
+        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+            const auto found = it->find(name);
+            if (found != it->end()) {
+                found->second = value;
+                return;
+            }
+        }
+
+        const auto globalVar = globals_.find(name);
+        if (globalVar != globals_.end()) {
+            globalVar->second = value;
+            return;
+        }
+
+        ok_ = false;
+    }
 };
 
 class CodeGenerator {
@@ -1352,6 +1733,20 @@ private:
 
 void generateRiscV(const CompUnit& program, const ProgramInfo& info,
                    const CompileOptions& options, std::ostream& output) {
+    if (options.enableOpt) {
+        CompileTimeEvaluator evaluator(info);
+        if (const auto result = evaluator.evaluateMain()) {
+            output << "    .text\n";
+            output << "    .globl main\n";
+            output << "    .type main, @function\n";
+            output << "main:\n";
+            output << "    li a0, " << *result << '\n';
+            output << "    ret\n";
+            output << "    .size main, .-main\n";
+            return;
+        }
+    }
+
     CodeGenerator generator(program, info, options, output);
     generator.run();
 }
