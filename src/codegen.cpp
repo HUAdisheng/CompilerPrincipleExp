@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace toyc {
@@ -678,12 +679,109 @@ private:
             pushScope();
         }
 
-        for (const auto& statement : block.statements) {
+        const std::vector<bool> deadAssignments =
+            options_.enableOpt ? findDeadAssignments(block)
+                               : std::vector<bool>(block.statements.size(), false);
+
+        for (std::size_t i = 0; i < block.statements.size(); ++i) {
+            if (deadAssignments[i]) {
+                continue;
+            }
+            const auto& statement = block.statements[i];
             emitStmt(*statement);
         }
 
         if (createScope) {
             popScope();
+        }
+    }
+
+    std::vector<bool> findDeadAssignments(const BlockStmt& block) const {
+        std::vector<bool> dead(block.statements.size(), false);
+        std::unordered_set<std::string> overwrittenBeforeRead;
+
+        for (std::size_t index = block.statements.size(); index > 0; --index) {
+            const Stmt& statement = *block.statements[index - 1];
+
+            if (const auto* assign = dynamic_cast<const AssignStmt*>(&statement)) {
+                if (overwrittenBeforeRead.contains(assign->name) &&
+                    !exprHasCall(*assign->value)) {
+                    dead[index - 1] = true;
+                }
+                removeExprUses(*assign->value, overwrittenBeforeRead);
+                overwrittenBeforeRead.insert(assign->name);
+                continue;
+            }
+
+            if (const auto* declStmt = dynamic_cast<const DeclStmt*>(&statement)) {
+                removeExprUses(*declStmt->decl->init, overwrittenBeforeRead);
+                overwrittenBeforeRead.erase(declStmt->decl->name);
+                continue;
+            }
+
+            if (const auto* exprStmt = dynamic_cast<const ExprStmt*>(&statement)) {
+                if (exprHasCall(*exprStmt->expr)) {
+                    overwrittenBeforeRead.clear();
+                } else {
+                    removeExprUses(*exprStmt->expr, overwrittenBeforeRead);
+                }
+                continue;
+            }
+
+            if (const auto* ret = dynamic_cast<const ReturnStmt*>(&statement)) {
+                if (ret->expr != nullptr) {
+                    removeExprUses(*ret->expr, overwrittenBeforeRead);
+                }
+                overwrittenBeforeRead.clear();
+                continue;
+            }
+
+            // Control-flow statements are barriers for this intentionally local
+            // optimization. Avoid reasoning across branches or loop iterations.
+            if (dynamic_cast<const IfStmt*>(&statement) != nullptr ||
+                dynamic_cast<const WhileStmt*>(&statement) != nullptr ||
+                dynamic_cast<const BreakStmt*>(&statement) != nullptr ||
+                dynamic_cast<const ContinueStmt*>(&statement) != nullptr ||
+                dynamic_cast<const BlockStmt*>(&statement) != nullptr) {
+                overwrittenBeforeRead.clear();
+            }
+        }
+
+        return dead;
+    }
+
+    bool exprHasCall(const Expr& expr) const {
+        if (dynamic_cast<const CallExpr*>(&expr) != nullptr) {
+            return true;
+        }
+        if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
+            return exprHasCall(*unary->operand);
+        }
+        if (const auto* binary = dynamic_cast<const BinaryExpr*>(&expr)) {
+            return exprHasCall(*binary->lhs) || exprHasCall(*binary->rhs);
+        }
+        return false;
+    }
+
+    void removeExprUses(const Expr& expr, std::unordered_set<std::string>& names) const {
+        if (const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr)) {
+            names.erase(identifier->name);
+            return;
+        }
+        if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
+            removeExprUses(*unary->operand, names);
+            return;
+        }
+        if (const auto* binary = dynamic_cast<const BinaryExpr*>(&expr)) {
+            removeExprUses(*binary->lhs, names);
+            removeExprUses(*binary->rhs, names);
+            return;
+        }
+        if (const auto* call = dynamic_cast<const CallExpr*>(&expr)) {
+            names.clear();
+            for (const auto& argument : call->arguments) {
+                removeExprUses(*argument, names);
+            }
         }
     }
 
