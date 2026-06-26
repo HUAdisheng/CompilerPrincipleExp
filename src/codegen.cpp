@@ -739,7 +739,8 @@ private:
 
             const std::string elseLabel = nextLabel("if_else");
             const std::string endLabel = nextLabel("if_end");
-            emitBranchIfFalse(*ifStmt->condition, elseLabel);
+            emitExpr(*ifStmt->condition);
+            emitLine("    beqz a0, " + elseLabel);
             emitStmt(*ifStmt->thenBranch);
             emitLine("    j " + endLabel);
             emitLine(elseLabel + ":");
@@ -774,7 +775,8 @@ private:
             const std::string endLabel = nextLabel("while_end");
             loopLabels_.push_back({headLabel, endLabel});
             emitLine(headLabel + ":");
-            emitBranchIfFalse(*whileStmt->condition, endLabel);
+            emitExpr(*whileStmt->condition);
+            emitLine("    beqz a0, " + endLabel);
             emitStmt(*whileStmt->body);
             emitLine("    j " + headLabel);
             emitLine(endLabel + ":");
@@ -1090,81 +1092,6 @@ private:
             releaseDynamicStack(stackArgBytes);
             releaseDynamicStack(padding);
             return;
-        }
-    }
-
-    void emitBranchIfFalse(const Expr& condition, const std::string& falseLabel) {
-        const auto* binary = dynamic_cast<const BinaryExpr*>(&condition);
-        if (binary != nullptr && emitComparisonBranchIfFalse(*binary, falseLabel)) {
-            return;
-        }
-
-        emitExpr(condition);
-        emitLine("    beqz a0, " + falseLabel);
-    }
-
-    bool emitComparisonBranchIfFalse(const BinaryExpr& binary,
-                                     const std::string& falseLabel) {
-        switch (binary.op) {
-            case BinaryOp::Less:
-            case BinaryOp::Greater:
-            case BinaryOp::LessEqual:
-            case BinaryOp::GreaterEqual:
-            case BinaryOp::Equal:
-            case BinaryOp::NotEqual:
-                break;
-            default:
-                return false;
-        }
-
-        std::int32_t rhsConst = 0;
-        if (tryEvaluateConstExpr(*binary.rhs, rhsConst)) {
-            emitExpr(*binary.lhs);
-            emitLoadImmediate("t0", rhsConst);
-            emitFalseComparisonBranch(binary.op, "a0", "t0", falseLabel);
-            return true;
-        }
-
-        std::int32_t lhsConst = 0;
-        if (tryEvaluateConstExpr(*binary.lhs, lhsConst)) {
-            emitExpr(*binary.rhs);
-            emitLoadImmediate("t0", lhsConst);
-            emitFalseComparisonBranch(binary.op, "t0", "a0", falseLabel);
-            return true;
-        }
-
-        emitExpr(*binary.lhs);
-        pushA0();
-        emitExpr(*binary.rhs);
-        popToT0();
-        emitFalseComparisonBranch(binary.op, "t0", "a0", falseLabel);
-        return true;
-    }
-
-    void emitFalseComparisonBranch(BinaryOp op, const std::string& lhsReg,
-                                   const std::string& rhsReg,
-                                   const std::string& falseLabel) {
-        switch (op) {
-            case BinaryOp::Less:
-                emitLine("    bge " + lhsReg + ", " + rhsReg + ", " + falseLabel);
-                return;
-            case BinaryOp::Greater:
-                emitLine("    bge " + rhsReg + ", " + lhsReg + ", " + falseLabel);
-                return;
-            case BinaryOp::LessEqual:
-                emitLine("    blt " + rhsReg + ", " + lhsReg + ", " + falseLabel);
-                return;
-            case BinaryOp::GreaterEqual:
-                emitLine("    blt " + lhsReg + ", " + rhsReg + ", " + falseLabel);
-                return;
-            case BinaryOp::Equal:
-                emitLine("    bne " + lhsReg + ", " + rhsReg + ", " + falseLabel);
-                return;
-            case BinaryOp::NotEqual:
-                emitLine("    beq " + lhsReg + ", " + rhsReg + ", " + falseLabel);
-                return;
-            default:
-                return;
         }
     }
 

@@ -48,7 +48,7 @@ class TopLevelItem;
 %token <integer> NUMBER
 %token <text> IDENTIFIER
 
-%type <expr> expression logical_or_expression logical_and_expression equality_expression relational_expression
+%type <expr> expression logical_or_expression logical_and_expression relational_expression
 %type <expr> additive_expression multiplicative_expression unary_expression primary_expression
 %type <stmt> statement
 %type <block> block
@@ -307,28 +307,13 @@ logical_or_expression
     ;
 
 logical_and_expression
-    : equality_expression
-      {
-          $$ = $1;
-      }
-    | logical_and_expression AND equality_expression
-      {
-          $$ = new toyc::BinaryExpr(toyc::BinaryOp::LogicalAnd, $1, $3);
-      }
-    ;
-
-equality_expression
     : relational_expression
       {
           $$ = $1;
       }
-    | equality_expression EQ relational_expression
+    | logical_and_expression AND relational_expression
       {
-          $$ = new toyc::BinaryExpr(toyc::BinaryOp::Equal, $1, $3);
-      }
-    | equality_expression NE relational_expression
-      {
-          $$ = new toyc::BinaryExpr(toyc::BinaryOp::NotEqual, $1, $3);
+          $$ = new toyc::BinaryExpr(toyc::BinaryOp::LogicalAnd, $1, $3);
       }
     ;
 
@@ -352,6 +337,14 @@ relational_expression
     | relational_expression GE additive_expression
       {
           $$ = new toyc::BinaryExpr(toyc::BinaryOp::GreaterEqual, $1, $3);
+      }
+    | relational_expression EQ additive_expression
+      {
+          $$ = new toyc::BinaryExpr(toyc::BinaryOp::Equal, $1, $3);
+      }
+    | relational_expression NE additive_expression
+      {
+          $$ = new toyc::BinaryExpr(toyc::BinaryOp::NotEqual, $1, $3);
       }
     ;
 
