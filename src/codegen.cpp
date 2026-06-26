@@ -442,9 +442,6 @@ private:
     std::vector<std::string> currentParamRegisters_;
     std::vector<std::string> currentSavedRegisters_;
     std::string currentExitLabel_;
-    std::string currentFunctionName_;
-    std::vector<std::unordered_map<std::string, const Expr*>> inlineArgScopes_;
-    int inlineDepth_ = 0;
     int dynamicStackDepth_ = 0;
 
     static int align16(int value) {
@@ -579,12 +576,9 @@ private:
         currentParamRegisters_ = layout.paramRegisters;
         currentSavedRegisters_ = layout.savedRegisters;
         currentExitLabel_ = nextLabel(function.name + "_exit");
-        currentFunctionName_ = function.name;
         dynamicStackDepth_ = 0;
         scopes_.clear();
         loopLabels_.clear();
-        inlineArgScopes_.clear();
-        inlineDepth_ = 0;
 
         emitLine("    .globl " + function.name);
         emitLine("    .type " + function.name + ", @function");
@@ -641,9 +635,6 @@ private:
         currentParamRegisters_.clear();
         currentSavedRegisters_.clear();
         currentExitLabel_.clear();
-        currentFunctionName_.clear();
-        inlineArgScopes_.clear();
-        inlineDepth_ = 0;
     }
 
     void pushScope() {
@@ -1014,10 +1005,6 @@ private:
         }
 
         if (const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr)) {
-            if (const Expr* inlineArgument = lookupInlineArgument(identifier->name)) {
-                emitExpr(*inlineArgument);
-                return;
-            }
             emitLoad(identifier->name);
             return;
         }
@@ -1079,10 +1066,6 @@ private:
         }
 
         if (const auto* call = dynamic_cast<const CallExpr*>(&expr)) {
-            if (options_.enableOpt && emitInlineCall(*call)) {
-                return;
-            }
-
             if (options_.enableOpt && emitOptimizedSimpleCall(*call)) {
                 return;
             }
@@ -1494,86 +1477,6 @@ private:
         }
         emitLine("    call " + call.callee);
         return true;
-    }
-
-    bool emitInlineCall(const CallExpr& call) {
-        if (inlineDepth_ >= 4) {
-            return false;
-        }
-
-        const FuncDef* function = findFunction(call.callee);
-        if (function == nullptr || function->name == currentFunctionName_ ||
-            function->returnType != ValueType::Int ||
-            function->params.size() != call.arguments.size()) {
-            return false;
-        }
-
-        const Expr* returnExpr = inlineReturnExpr(*function);
-        if (returnExpr == nullptr || exprContainsCall(*returnExpr)) {
-            return false;
-        }
-
-        for (const auto& argument : call.arguments) {
-            if (exprContainsCall(*argument)) {
-                return false;
-            }
-        }
-
-        std::unordered_map<std::string, const Expr*> arguments;
-        for (std::size_t i = 0; i < function->params.size(); ++i) {
-            arguments.emplace(function->params[i], call.arguments[i].get());
-        }
-
-        ++inlineDepth_;
-        inlineArgScopes_.push_back(std::move(arguments));
-        emitExpr(*returnExpr);
-        inlineArgScopes_.pop_back();
-        --inlineDepth_;
-        return true;
-    }
-
-    const FuncDef* findFunction(const std::string& name) const {
-        for (const FuncDef* function : info_.functionOrder) {
-            if (function->name == name) {
-                return function;
-            }
-        }
-        return nullptr;
-    }
-
-    const Expr* inlineReturnExpr(const FuncDef& function) const {
-        if (function.body->statements.size() != 1) {
-            return nullptr;
-        }
-
-        const auto* ret = dynamic_cast<const ReturnStmt*>(function.body->statements.front().get());
-        if (ret == nullptr || ret->expr == nullptr) {
-            return nullptr;
-        }
-        return ret->expr.get();
-    }
-
-    bool exprContainsCall(const Expr& expr) const {
-        if (dynamic_cast<const CallExpr*>(&expr) != nullptr) {
-            return true;
-        }
-        if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
-            return exprContainsCall(*unary->operand);
-        }
-        if (const auto* binary = dynamic_cast<const BinaryExpr*>(&expr)) {
-            return exprContainsCall(*binary->lhs) || exprContainsCall(*binary->rhs);
-        }
-        return false;
-    }
-
-    const Expr* lookupInlineArgument(const std::string& name) const {
-        for (auto it = inlineArgScopes_.rbegin(); it != inlineArgScopes_.rend(); ++it) {
-            const auto found = it->find(name);
-            if (found != it->end()) {
-                return found->second;
-            }
-        }
-        return nullptr;
     }
 
     bool canEmitSimpleExprToRegister(const Expr& expr) const {
