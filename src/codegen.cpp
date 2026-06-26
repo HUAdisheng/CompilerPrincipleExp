@@ -66,7 +66,7 @@ private:
     std::unordered_map<std::string, const FuncDef*> functions_;
     std::unordered_map<std::string, std::int32_t> globals_;
     std::vector<std::unordered_map<std::string, std::int32_t>> scopes_;
-    std::int64_t budget_ = 200000000;
+    std::int64_t budget_ = 50000;
     int callDepth_ = 0;
     bool ok_ = true;
 
