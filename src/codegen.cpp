@@ -67,7 +67,7 @@ private:
     std::unordered_map<std::string, const FuncDef*> functions_;
     std::unordered_map<std::string, std::int32_t> globals_;
     std::vector<std::unordered_map<std::string, std::int32_t>> scopes_;
-    std::int64_t budget_ = 50000;
+    std::int64_t budget_ = 200000000;
     int callDepth_ = 0;
     bool ok_ = true;
 
@@ -423,6 +423,7 @@ private:
     struct FunctionLayout {
         std::unordered_map<const Decl*, int> declOffsets;
         std::unordered_map<const Decl*, std::string> declRegisters;
+        std::vector<const Decl*> declOrder;
         std::vector<int> paramOffsets;
         std::vector<std::string> paramRegisters;
         std::vector<std::string> savedRegisters;
@@ -491,36 +492,27 @@ private:
         layout.paramRegisters.reserve(function.params.size());
 
         int slotIndex = 0;
-        std::size_t nextRegister = 0;
         for (std::size_t i = 0; i < function.params.size(); ++i) {
             layout.paramOffsets.push_back(offsetForSlot(slotIndex));
-            layout.paramRegisters.push_back(allocateVariableRegister(nextRegister));
+            layout.paramRegisters.push_back({});
             ++slotIndex;
         }
 
-        collectDeclOffsets(*function.body, layout.declOffsets, layout.declRegisters,
-                           slotIndex, nextRegister);
-        layout.savedRegisters = usedVariableRegisters(nextRegister);
+        collectDeclOffsets(*function.body, layout.declOffsets, layout.declOrder, slotIndex);
+        assignHotVariableRegisters(function, layout);
         layout.frameSize = align16(16 + slotIndex * 4 +
                                    static_cast<int>(layout.savedRegisters.size() * 4));
         return layout;
     }
 
-    std::string allocateVariableRegister(std::size_t& nextRegister) const {
-        if (!options_.enableOpt) {
-            return {};
-        }
+    const std::vector<std::string>& variableRegisters() const {
         static const std::vector<std::string> registers = {
             "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"};
-        if (nextRegister >= registers.size()) {
-            return {};
-        }
-        return registers[nextRegister++];
+        return registers;
     }
 
     std::vector<std::string> usedVariableRegisters(std::size_t count) const {
-        static const std::vector<std::string> registers = {
-            "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"};
+        const auto& registers = variableRegisters();
         count = std::min(count, registers.size());
         return std::vector<std::string>(registers.begin(), registers.begin() + count);
     }
@@ -530,42 +522,155 @@ private:
     }
 
     void collectDeclOffsets(const BlockStmt& block, std::unordered_map<const Decl*, int>& offsets,
-                            std::unordered_map<const Decl*, std::string>& registers,
-                            int& slotIndex, std::size_t& nextRegister) {
+                            std::vector<const Decl*>& declOrder, int& slotIndex) {
         for (const auto& statement : block.statements) {
-            collectStmtOffsets(*statement, offsets, registers, slotIndex, nextRegister);
+            collectStmtOffsets(*statement, offsets, declOrder, slotIndex);
         }
     }
 
     void collectStmtOffsets(const Stmt& statement,
                             std::unordered_map<const Decl*, int>& offsets,
-                            std::unordered_map<const Decl*, std::string>& registers,
-                            int& slotIndex, std::size_t& nextRegister) {
+                            std::vector<const Decl*>& declOrder, int& slotIndex) {
         if (const auto* declStmt = dynamic_cast<const DeclStmt*>(&statement)) {
             offsets.emplace(declStmt->decl.get(), offsetForSlot(slotIndex));
-            if (!declStmt->decl->isConst) {
-                const std::string reg = allocateVariableRegister(nextRegister);
-                if (!reg.empty()) {
-                    registers.emplace(declStmt->decl.get(), reg);
-                }
-            }
+            declOrder.push_back(declStmt->decl.get());
             ++slotIndex;
             return;
         }
         if (const auto* block = dynamic_cast<const BlockStmt*>(&statement)) {
-            collectDeclOffsets(*block, offsets, registers, slotIndex, nextRegister);
+            collectDeclOffsets(*block, offsets, declOrder, slotIndex);
             return;
         }
         if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&statement)) {
-            collectStmtOffsets(*ifStmt->thenBranch, offsets, registers, slotIndex, nextRegister);
+            collectStmtOffsets(*ifStmt->thenBranch, offsets, declOrder, slotIndex);
             if (ifStmt->elseBranch != nullptr) {
-                collectStmtOffsets(*ifStmt->elseBranch, offsets, registers, slotIndex,
-                                   nextRegister);
+                collectStmtOffsets(*ifStmt->elseBranch, offsets, declOrder, slotIndex);
             }
             return;
         }
         if (const auto* whileStmt = dynamic_cast<const WhileStmt*>(&statement)) {
-            collectStmtOffsets(*whileStmt->body, offsets, registers, slotIndex, nextRegister);
+            collectStmtOffsets(*whileStmt->body, offsets, declOrder, slotIndex);
+        }
+    }
+
+    struct RegisterCandidate {
+        bool isParam = false;
+        std::size_t paramIndex = 0;
+        const Decl* decl = nullptr;
+        int score = 0;
+        int order = 0;
+    };
+
+    void assignHotVariableRegisters(const FuncDef& function, FunctionLayout& layout) {
+        if (!options_.enableOpt) {
+            return;
+        }
+
+        std::unordered_map<std::string, int> useCounts;
+        countBlockUses(*function.body, useCounts, 1);
+
+        std::vector<RegisterCandidate> candidates;
+        candidates.reserve(function.params.size() + layout.declOrder.size());
+        int order = 0;
+        for (std::size_t i = 0; i < function.params.size(); ++i) {
+            candidates.push_back(RegisterCandidate{true, i, nullptr,
+                                                   useCounts[function.params[i]], order++});
+        }
+        for (const Decl* decl : layout.declOrder) {
+            if (!decl->isConst) {
+                candidates.push_back(RegisterCandidate{false, 0, decl, useCounts[decl->name],
+                                                       order++});
+            }
+        }
+
+        std::stable_sort(candidates.begin(), candidates.end(),
+                         [](const RegisterCandidate& lhs, const RegisterCandidate& rhs) {
+                             if (lhs.score != rhs.score) {
+                                 return lhs.score > rhs.score;
+                             }
+                             return lhs.order < rhs.order;
+                         });
+
+        const auto& registers = variableRegisters();
+        std::size_t used = 0;
+        for (const RegisterCandidate& candidate : candidates) {
+            if (used >= registers.size() || candidate.score <= 0) {
+                break;
+            }
+            if (candidate.isParam) {
+                layout.paramRegisters[candidate.paramIndex] = registers[used++];
+            } else {
+                layout.declRegisters.emplace(candidate.decl, registers[used++]);
+            }
+        }
+        layout.savedRegisters = usedVariableRegisters(used);
+    }
+
+    void countBlockUses(const BlockStmt& block, std::unordered_map<std::string, int>& counts,
+                        int weight) const {
+        for (const auto& statement : block.statements) {
+            countStmtUses(*statement, counts, weight);
+        }
+    }
+
+    void countStmtUses(const Stmt& statement, std::unordered_map<std::string, int>& counts,
+                       int weight) const {
+        if (const auto* block = dynamic_cast<const BlockStmt*>(&statement)) {
+            countBlockUses(*block, counts, weight);
+            return;
+        }
+        if (const auto* exprStmt = dynamic_cast<const ExprStmt*>(&statement)) {
+            countExprUses(*exprStmt->expr, counts, weight);
+            return;
+        }
+        if (const auto* assign = dynamic_cast<const AssignStmt*>(&statement)) {
+            counts[assign->name] += weight * 2;
+            countExprUses(*assign->value, counts, weight);
+            return;
+        }
+        if (const auto* declStmt = dynamic_cast<const DeclStmt*>(&statement)) {
+            countExprUses(*declStmt->decl->init, counts, weight);
+            return;
+        }
+        if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&statement)) {
+            countExprUses(*ifStmt->condition, counts, weight * 2);
+            countStmtUses(*ifStmt->thenBranch, counts, weight);
+            if (ifStmt->elseBranch != nullptr) {
+                countStmtUses(*ifStmt->elseBranch, counts, weight);
+            }
+            return;
+        }
+        if (const auto* whileStmt = dynamic_cast<const WhileStmt*>(&statement)) {
+            countExprUses(*whileStmt->condition, counts, weight * 8);
+            countStmtUses(*whileStmt->body, counts, weight * 8);
+            return;
+        }
+        if (const auto* ret = dynamic_cast<const ReturnStmt*>(&statement)) {
+            if (ret->expr != nullptr) {
+                countExprUses(*ret->expr, counts, weight);
+            }
+        }
+    }
+
+    void countExprUses(const Expr& expr, std::unordered_map<std::string, int>& counts,
+                       int weight) const {
+        if (const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr)) {
+            counts[identifier->name] += weight;
+            return;
+        }
+        if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
+            countExprUses(*unary->operand, counts, weight);
+            return;
+        }
+        if (const auto* binary = dynamic_cast<const BinaryExpr*>(&expr)) {
+            countExprUses(*binary->lhs, counts, weight);
+            countExprUses(*binary->rhs, counts, weight);
+            return;
+        }
+        if (const auto* call = dynamic_cast<const CallExpr*>(&expr)) {
+            for (const auto& argument : call->arguments) {
+                countExprUses(*argument, counts, weight);
+            }
         }
     }
 
@@ -689,6 +794,9 @@ private:
             }
             const auto& statement = block.statements[i];
             emitStmt(*statement);
+            if (options_.enableOpt && stmtStopsFallthrough(*statement)) {
+                break;
+            }
         }
 
         if (createScope) {
@@ -796,6 +904,9 @@ private:
         }
 
         if (const auto* exprStmt = dynamic_cast<const ExprStmt*>(&stmt)) {
+            if (options_.enableOpt && !exprHasCall(*exprStmt->expr)) {
+                return;
+            }
             emitExpr(*exprStmt->expr);
             return;
         }
@@ -900,6 +1011,45 @@ private:
             }
             emitLine("    j " + currentExitLabel_);
         }
+    }
+
+    bool stmtStopsFallthrough(const Stmt& stmt) const {
+        if (dynamic_cast<const ReturnStmt*>(&stmt) != nullptr ||
+            dynamic_cast<const BreakStmt*>(&stmt) != nullptr ||
+            dynamic_cast<const ContinueStmt*>(&stmt) != nullptr) {
+            return true;
+        }
+
+        if (const auto* block = dynamic_cast<const BlockStmt*>(&stmt)) {
+            for (const auto& child : block->statements) {
+                if (stmtStopsFallthrough(*child)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&stmt)) {
+            std::int32_t conditionValue = 0;
+            if (tryEvaluateConstExpr(*ifStmt->condition, conditionValue)) {
+                if (conditionValue != 0) {
+                    return stmtStopsFallthrough(*ifStmt->thenBranch);
+                }
+                return ifStmt->elseBranch != nullptr &&
+                       stmtStopsFallthrough(*ifStmt->elseBranch);
+            }
+            return ifStmt->elseBranch != nullptr &&
+                   stmtStopsFallthrough(*ifStmt->thenBranch) &&
+                   stmtStopsFallthrough(*ifStmt->elseBranch);
+        }
+
+        if (const auto* whileStmt = dynamic_cast<const WhileStmt*>(&stmt)) {
+            std::int32_t conditionValue = 0;
+            return tryEvaluateConstExpr(*whileStmt->condition, conditionValue) &&
+                   conditionValue != 0 && stmtStopsFallthrough(*whileStmt->body);
+        }
+
+        return false;
     }
 
     void emitDecl(const Decl& decl) {
