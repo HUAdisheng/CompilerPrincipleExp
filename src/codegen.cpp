@@ -913,6 +913,9 @@ private:
 
         if (const auto* assign = dynamic_cast<const AssignStmt*>(&stmt)) {
             if (options_.enableOpt) {
+                if (emitOptimizedAssignment(*assign)) {
+                    return;
+                }
                 if (emitOptimizedSelfAssignment(*assign)) {
                     return;
                 }
@@ -948,8 +951,10 @@ private:
 
             const std::string elseLabel = nextLabel("if_else");
             const std::string endLabel = nextLabel("if_end");
-            emitExpr(*ifStmt->condition);
-            emitLine("    beqz a0, " + elseLabel);
+            if (!emitBranchIfFalse(*ifStmt->condition, elseLabel)) {
+                emitExpr(*ifStmt->condition);
+                emitLine("    beqz a0, " + elseLabel);
+            }
             emitStmt(*ifStmt->thenBranch);
             emitLine("    j " + endLabel);
             emitLine(elseLabel + ":");
@@ -984,8 +989,10 @@ private:
             const std::string endLabel = nextLabel("while_end");
             loopLabels_.push_back({headLabel, endLabel});
             emitLine(headLabel + ":");
-            emitExpr(*whileStmt->condition);
-            emitLine("    beqz a0, " + endLabel);
+            if (!emitBranchIfFalse(*whileStmt->condition, endLabel)) {
+                emitExpr(*whileStmt->condition);
+                emitLine("    beqz a0, " + endLabel);
+            }
             emitStmt(*whileStmt->body);
             emitLine("    j " + headLabel);
             emitLine(endLabel + ":");
@@ -1087,6 +1094,23 @@ private:
                 scopes_.back().emplace(
                     decl.name, Binding{Binding::Kind::LocalVar, offsetIt->second, 0, reg});
                 return;
+            }
+            if (!reg.empty()) {
+                if (const auto* binary = dynamic_cast<const BinaryExpr*>(decl.init.get())) {
+                    if (emitBinaryToRegister(reg, *binary)) {
+                        scopes_.back().emplace(
+                            decl.name,
+                            Binding{Binding::Kind::LocalVar, offsetIt->second, 0, reg});
+                        return;
+                    }
+                }
+                if (canEmitSimpleExprToRegister(*decl.init)) {
+                    emitSimpleExprToRegister(*decl.init, reg);
+                    scopes_.back().emplace(
+                        decl.name,
+                        Binding{Binding::Kind::LocalVar, offsetIt->second, 0, reg});
+                    return;
+                }
             }
         }
 
@@ -1607,6 +1631,233 @@ private:
         return false;
     }
 
+    bool emitOptimizedAssignment(const AssignStmt& assign) {
+        const Binding* target = lookupBinding(assign.name);
+        if (target == nullptr || target->kind == Binding::Kind::LocalConst ||
+            target->kind == Binding::Kind::GlobalConst) {
+            return false;
+        }
+
+        const std::string destination =
+            target->kind == Binding::Kind::LocalVar && !target->reg.empty() ? target->reg
+                                                                            : "a0";
+
+        if (const auto* binary = dynamic_cast<const BinaryExpr*>(assign.value.get())) {
+            if (emitBinaryToRegister(destination, *binary)) {
+                if (destination == "a0") {
+                    emitStore(assign.name);
+                }
+                return true;
+            }
+        }
+
+        if (canEmitSimpleExprToRegister(*assign.value)) {
+            emitSimpleExprToRegister(*assign.value, destination);
+            if (destination == "a0") {
+                emitStore(assign.name);
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    bool emitBinaryToRegister(const std::string& destination, const BinaryExpr& binary) {
+        if (binary.op == BinaryOp::LogicalAnd || binary.op == BinaryOp::LogicalOr ||
+            !canEmitSimpleExprToRegister(*binary.lhs) ||
+            !canEmitSimpleExprToRegister(*binary.rhs)) {
+            return false;
+        }
+
+        std::int32_t value = 0;
+        if (tryEvaluateConstExpr(binary, value)) {
+            emitLoadImmediate(destination, value);
+            return true;
+        }
+
+        std::int32_t rhsConst = 0;
+        if (tryEvaluateConstExpr(*binary.rhs, rhsConst) &&
+            emitBinaryConstToRegister(destination, binary.op, *binary.lhs, rhsConst, false)) {
+            return true;
+        }
+
+        std::int32_t lhsConst = 0;
+        if (tryEvaluateConstExpr(*binary.lhs, lhsConst) &&
+            emitBinaryConstToRegister(destination, binary.op, *binary.rhs, lhsConst, true)) {
+            return true;
+        }
+
+        const std::string lhsReg = loadSimpleOperand(*binary.lhs, "t0");
+        const std::string rhsReg = loadSimpleOperand(*binary.rhs, "t1");
+        emitBinaryRegOpToDest(binary.op, destination, lhsReg, rhsReg);
+        return true;
+    }
+
+    bool emitBinaryConstToRegister(const std::string& destination, BinaryOp op,
+                                   const Expr& otherExpr, std::int32_t constant,
+                                   bool constantOnLhs) {
+        if (!canEmitSimpleExprToRegister(otherExpr)) {
+            return false;
+        }
+
+        const std::string otherReg = loadSimpleOperand(otherExpr, "t0");
+        switch (op) {
+            case BinaryOp::Add:
+                if (fitsI12(constant)) {
+                    emitAddImmediate(destination, otherReg, constant);
+                } else {
+                    emitLoadImmediate("t1", constant);
+                    emitLine("    add " + destination + ", " + otherReg + ", t1");
+                }
+                return true;
+            case BinaryOp::Sub:
+                if (!constantOnLhs && constant != std::numeric_limits<std::int32_t>::min() &&
+                    fitsI12(-constant)) {
+                    emitAddImmediate(destination, otherReg, -constant);
+                } else {
+                    emitLoadImmediate("t1", constant);
+                    if (constantOnLhs) {
+                        emitLine("    sub " + destination + ", t1, " + otherReg);
+                    } else {
+                        emitLine("    sub " + destination + ", " + otherReg + ", t1");
+                    }
+                }
+                return true;
+            case BinaryOp::Mul:
+                if (constant == 0) {
+                    emitLoadImmediate(destination, 0);
+                } else if (constant == 1) {
+                    emitMove(destination, otherReg);
+                } else if (constant == -1) {
+                    emitLine("    neg " + destination + ", " + otherReg);
+                } else {
+                    emitLoadImmediate("t1", constant);
+                    emitLine("    mul " + destination + ", " + otherReg + ", t1");
+                }
+                return true;
+            case BinaryOp::Div:
+                if (!constantOnLhs && constant == 1) {
+                    emitMove(destination, otherReg);
+                    return true;
+                }
+                break;
+            case BinaryOp::Mod:
+                if (!constantOnLhs && constant == 1) {
+                    emitLoadImmediate(destination, 0);
+                    return true;
+                }
+                break;
+            case BinaryOp::Less:
+                if (!constantOnLhs && fitsI12(constant)) {
+                    emitLine("    slti " + destination + ", " + otherReg + ", " +
+                             std::to_string(constant));
+                    return true;
+                }
+                break;
+            case BinaryOp::GreaterEqual:
+                if (!constantOnLhs && fitsI12(constant)) {
+                    emitLine("    slti " + destination + ", " + otherReg + ", " +
+                             std::to_string(constant));
+                    emitLine("    xori " + destination + ", " + destination + ", 1");
+                    return true;
+                }
+                break;
+            case BinaryOp::Equal:
+                if (constant == 0) {
+                    emitLine("    seqz " + destination + ", " + otherReg);
+                    return true;
+                }
+                break;
+            case BinaryOp::NotEqual:
+                if (constant == 0) {
+                    emitLine("    snez " + destination + ", " + otherReg);
+                    return true;
+                }
+                break;
+            case BinaryOp::Greater:
+            case BinaryOp::LessEqual:
+            case BinaryOp::LogicalAnd:
+            case BinaryOp::LogicalOr:
+                break;
+        }
+
+        emitLoadImmediate("t1", constant);
+        if (constantOnLhs) {
+            emitBinaryRegOpToDest(op, destination, "t1", otherReg);
+        } else {
+            emitBinaryRegOpToDest(op, destination, otherReg, "t1");
+        }
+        return true;
+    }
+
+    bool emitBranchIfFalse(const Expr& condition, const std::string& falseLabel) {
+        if (canEmitSimpleExprToRegister(condition)) {
+            const std::string conditionReg = loadSimpleOperand(condition, "t0");
+            emitLine("    beqz " + conditionReg + ", " + falseLabel);
+            return true;
+        }
+
+        const auto* binary = dynamic_cast<const BinaryExpr*>(&condition);
+        if (binary == nullptr || !canEmitSimpleExprToRegister(*binary->lhs) ||
+            !canEmitSimpleExprToRegister(*binary->rhs)) {
+            return false;
+        }
+
+        switch (binary->op) {
+            case BinaryOp::Less: {
+                const std::string lhs = loadSimpleOperand(*binary->lhs, "t0");
+                const std::string rhs = loadSimpleOperand(*binary->rhs, "t1");
+                emitLine("    bge " + lhs + ", " + rhs + ", " + falseLabel);
+                return true;
+            }
+            case BinaryOp::Greater: {
+                const std::string lhs = loadSimpleOperand(*binary->lhs, "t0");
+                const std::string rhs = loadSimpleOperand(*binary->rhs, "t1");
+                emitLine("    bge " + rhs + ", " + lhs + ", " + falseLabel);
+                return true;
+            }
+            case BinaryOp::LessEqual: {
+                const std::string lhs = loadSimpleOperand(*binary->lhs, "t0");
+                const std::string rhs = loadSimpleOperand(*binary->rhs, "t1");
+                emitLine("    blt " + rhs + ", " + lhs + ", " + falseLabel);
+                return true;
+            }
+            case BinaryOp::GreaterEqual: {
+                const std::string lhs = loadSimpleOperand(*binary->lhs, "t0");
+                const std::string rhs = loadSimpleOperand(*binary->rhs, "t1");
+                emitLine("    blt " + lhs + ", " + rhs + ", " + falseLabel);
+                return true;
+            }
+            case BinaryOp::Equal: {
+                const std::string lhs = loadSimpleOperand(*binary->lhs, "t0");
+                const std::string rhs = loadSimpleOperand(*binary->rhs, "t1");
+                emitLine("    bne " + lhs + ", " + rhs + ", " + falseLabel);
+                return true;
+            }
+            case BinaryOp::NotEqual: {
+                const std::string lhs = loadSimpleOperand(*binary->lhs, "t0");
+                const std::string rhs = loadSimpleOperand(*binary->rhs, "t1");
+                emitLine("    beq " + lhs + ", " + rhs + ", " + falseLabel);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    std::string loadSimpleOperand(const Expr& expr, const std::string& scratch) {
+        if (const auto* identifier = dynamic_cast<const IdentifierExpr*>(&expr)) {
+            if (const Binding* binding = lookupBinding(identifier->name)) {
+                if (binding->kind == Binding::Kind::LocalVar && !binding->reg.empty()) {
+                    return binding->reg;
+                }
+            }
+        }
+
+        emitSimpleExprToRegister(expr, scratch);
+        return scratch;
+    }
+
     bool emitSelfAssignmentWithOther(const std::string& targetReg, BinaryOp op,
                                      const Expr& otherExpr, bool otherOnLhs) {
         std::int32_t constant = 0;
@@ -1785,43 +2036,48 @@ private:
     }
 
     void emitBinaryRegOp(BinaryOp op, const std::string& lhsReg, const std::string& rhsReg) {
+        emitBinaryRegOpToDest(op, "a0", lhsReg, rhsReg);
+    }
+
+    void emitBinaryRegOpToDest(BinaryOp op, const std::string& destination,
+                               const std::string& lhsReg, const std::string& rhsReg) {
         switch (op) {
             case BinaryOp::Add:
-                emitLine("    add a0, " + lhsReg + ", " + rhsReg);
+                emitLine("    add " + destination + ", " + lhsReg + ", " + rhsReg);
                 return;
             case BinaryOp::Sub:
-                emitLine("    sub a0, " + lhsReg + ", " + rhsReg);
+                emitLine("    sub " + destination + ", " + lhsReg + ", " + rhsReg);
                 return;
             case BinaryOp::Mul:
-                emitLine("    mul a0, " + lhsReg + ", " + rhsReg);
+                emitLine("    mul " + destination + ", " + lhsReg + ", " + rhsReg);
                 return;
             case BinaryOp::Div:
-                emitLine("    div a0, " + lhsReg + ", " + rhsReg);
+                emitLine("    div " + destination + ", " + lhsReg + ", " + rhsReg);
                 return;
             case BinaryOp::Mod:
-                emitLine("    rem a0, " + lhsReg + ", " + rhsReg);
+                emitLine("    rem " + destination + ", " + lhsReg + ", " + rhsReg);
                 return;
             case BinaryOp::Less:
-                emitLine("    slt a0, " + lhsReg + ", " + rhsReg);
+                emitLine("    slt " + destination + ", " + lhsReg + ", " + rhsReg);
                 return;
             case BinaryOp::Greater:
-                emitLine("    slt a0, " + rhsReg + ", " + lhsReg);
+                emitLine("    slt " + destination + ", " + rhsReg + ", " + lhsReg);
                 return;
             case BinaryOp::LessEqual:
-                emitLine("    slt a0, " + rhsReg + ", " + lhsReg);
-                emitLine("    xori a0, a0, 1");
+                emitLine("    slt " + destination + ", " + rhsReg + ", " + lhsReg);
+                emitLine("    xori " + destination + ", " + destination + ", 1");
                 return;
             case BinaryOp::GreaterEqual:
-                emitLine("    slt a0, " + lhsReg + ", " + rhsReg);
-                emitLine("    xori a0, a0, 1");
+                emitLine("    slt " + destination + ", " + lhsReg + ", " + rhsReg);
+                emitLine("    xori " + destination + ", " + destination + ", 1");
                 return;
             case BinaryOp::Equal:
-                emitLine("    sub t1, " + lhsReg + ", " + rhsReg);
-                emitLine("    seqz a0, t1");
+                emitLine("    sub " + destination + ", " + lhsReg + ", " + rhsReg);
+                emitLine("    seqz " + destination + ", " + destination);
                 return;
             case BinaryOp::NotEqual:
-                emitLine("    sub t1, " + lhsReg + ", " + rhsReg);
-                emitLine("    snez a0, t1");
+                emitLine("    sub " + destination + ", " + lhsReg + ", " + rhsReg);
+                emitLine("    snez " + destination + ", " + destination);
                 return;
             case BinaryOp::LogicalAnd:
             case BinaryOp::LogicalOr:
