@@ -12,6 +12,10 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ir_builder.hpp"
+#include "optimizer.hpp"
+#include "ir_codegen.hpp"
+
 namespace toyc {
 namespace {
 
@@ -2259,6 +2263,11 @@ void generateRiscV(const CompUnit& program, const ProgramInfo& info,
             output << "    .size main, .-main\n";
             return;
         }
+
+        ir::IRModule module = ir::buildIR(program, info);
+        ir::optimize(module);
+        ir::emitRiscV(module, output);
+        return;
     }
 
     CodeGenerator generator(program, info, options, output);

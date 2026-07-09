@@ -33,6 +33,10 @@ add_executable(
     src/ast.cpp
     src/semantic.cpp
     src/codegen.cpp
+    src/ir.cpp
+    src/ir_builder.cpp
+    src/optimizer.cpp
+    src/ir_codegen.cpp
     ${BISON_ToyCParser_OUTPUTS}
     ${FLEX_ToyCLexer_OUTPUTS}
 )
