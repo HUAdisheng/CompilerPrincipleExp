@@ -1,4 +1,5 @@
 #include "ir_builder.hpp"
+#include <algorithm>
 #include <cassert>
 #include <stdexcept>
 
