@@ -92,10 +92,23 @@ void constProp(IRFunction& func) {
 
 // Copy propagation
 void copyProp(IRFunction& func) {
+    // Global substitution is only sound for VRegs with a single static
+    // definition site. Function parameters have an implicit definition at
+    // entry, so a VReg that is both a parameter and later re-assigned (e.g.
+    // by tail-call elimination rewriting into the param VReg) must not be
+    // treated as a safe copy source/dest, or uses before the re-assignment
+    // would be incorrectly rewritten to the later value.
+    std::unordered_map<VReg, int> defCount;
+    for (VReg pv : func.paramVRegs) defCount[pv]++;
+    for (auto& bb : func.blocks)
+        for (auto& inst : bb.insts)
+            if (inst.dest != VREG_NONE) defCount[inst.dest]++;
+
     std::unordered_map<VReg, VReg> copies;
     for (auto& bb : func.blocks) {
         for (auto& inst : bb.insts) {
-            if (inst.op == Op::Copy && inst.src1 != VREG_NONE) {
+            if (inst.op == Op::Copy && inst.src1 != VREG_NONE &&
+                defCount[inst.dest] == 1) {
                 VReg src = inst.src1;
                 while (copies.count(src)) src = copies[src];
                 copies[inst.dest] = src;
@@ -202,6 +215,13 @@ void strengthReduce(IRFunction& func) {
     }
 }
 
+bool isSelfRecursive(const IRFunction& f) {
+    for (auto& bb : f.blocks)
+        for (auto& inst : bb.insts)
+            if (inst.op == Op::Call && inst.name == f.name) return true;
+    return false;
+}
+
 // Function inlining
 void inlineSmallFunctions(IRModule& module) {
     std::unordered_map<std::string, int> funcIndex;
@@ -221,6 +241,7 @@ void inlineSmallFunctions(IRModule& module) {
                     auto fit = funcIndex.find(inst.name);
                     if (fit == funcIndex.end()) continue;
                     auto& callee = module.functions[fit->second];
+                    if (isSelfRecursive(callee)) continue;
                     int totalInsts = 0;
                     for (auto& cb : callee.blocks) totalInsts += (int)cb.insts.size();
                     if (totalInsts > 40) continue;
@@ -460,13 +481,17 @@ void mem2reg(IRFunction& func) {
     // Compute exit slot values for each block
     // (last StoreLocal value per slot before block ends, or from LoadLocal)
     bool changed = true;
+    int entryBlockId = func.blocks[0].id;
     std::unordered_map<int, std::unordered_map<int, VReg>> blockExitSlots;
     while (changed) {
         changed = false;
         for (auto& bb : func.blocks) {
             std::unordered_map<int, VReg> slotVal;
-            // If single predecessor, start from pred's exit values
-            if (bb.preds.size() == 1) {
+            // If single predecessor, start from pred's exit values.
+            // The entry block has an implicit predecessor (the caller)
+            // that never shows up in preds, so it must never be treated
+            // as having a known incoming slot state.
+            if (bb.id != entryBlockId && bb.preds.size() == 1) {
                 auto it = blockExitSlots.find(bb.preds[0]);
                 if (it != blockExitSlots.end()) slotVal = it->second;
             }
@@ -488,6 +513,7 @@ void mem2reg(IRFunction& func) {
 
     // Now use entry values to forward loads at block start
     for (auto& bb : func.blocks) {
+        if (bb.id == entryBlockId) continue;
         if (bb.preds.size() != 1) continue;
         auto predIt = blockExitSlots.find(bb.preds[0]);
         if (predIt == blockExitSlots.end()) continue;
