@@ -19,7 +19,7 @@ $(GEN_DIR)/parser.hpp: $(GEN_DIR)/parser.cpp
 $(GEN_DIR)/lexer.cpp: src/lexer.l $(GEN_DIR)/parser.hpp | $(GEN_DIR)
 	flex -o $(GEN_DIR)/lexer.cpp src/lexer.l
 
-compiler: src/main.cpp src/ast.cpp src/semantic.cpp src/codegen.cpp $(GEN_DIR)/parser.cpp $(GEN_DIR)/lexer.cpp
+compiler: src/main.cpp src/ast.cpp src/semantic.cpp src/codegen.cpp src/ir.cpp src/ir_builder.cpp src/optimizer.cpp src/ir_codegen.cpp $(GEN_DIR)/parser.cpp $(GEN_DIR)/lexer.cpp
 	$(CXX) $(CXXFLAGS) -Isrc -I$(GEN_DIR) $^ -o $@
 
 clean:

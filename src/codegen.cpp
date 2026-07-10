@@ -422,6 +422,33 @@ private:
     }
 };
 
+// The IR optimizer intentionally uses a lightweight memory model.  Its local
+// forwarding is effective for straight-line code but a loop back edge makes
+// the incoming value of a local path-sensitive.  The established AST emitter
+// already allocates hot loop variables to registers, so it is both safer and
+// faster for loop-heavy programs.
+bool hasWhileStmt(const Stmt& statement) {
+    if (dynamic_cast<const WhileStmt*>(&statement) != nullptr) {
+        return true;
+    }
+    if (const auto* block = dynamic_cast<const BlockStmt*>(&statement)) {
+        for (const auto& child : block->statements) {
+            if (hasWhileStmt(*child)) return true;
+        }
+    } else if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&statement)) {
+        if (hasWhileStmt(*ifStmt->thenBranch)) return true;
+        if (ifStmt->elseBranch != nullptr && hasWhileStmt(*ifStmt->elseBranch)) return true;
+    }
+    return false;
+}
+
+bool hasLoop(const ProgramInfo& info) {
+    for (const FuncDef* function : info.functionOrder) {
+        if (hasWhileStmt(*function->body)) return true;
+    }
+    return false;
+}
+
 class CodeGenerator {
 public:
     CodeGenerator(const CompUnit& program, const ProgramInfo& programInfo,
@@ -2264,10 +2291,15 @@ void generateRiscV(const CompUnit& program, const ProgramInfo& info,
             return;
         }
 
-        ir::IRModule module = ir::buildIR(program, info);
-        ir::optimize(module);
-        ir::emitRiscV(module, output);
-        return;
+        // Keep the IR path for straight-line and recursive programs, where
+        // folding, inlining, and tail-call elimination are beneficial.  Use
+        // the loop-aware backend for a control-flow graph with a back edge.
+        if (!hasLoop(info)) {
+            ir::IRModule module = ir::buildIR(program, info);
+            ir::optimize(module);
+            ir::emitRiscV(module, output);
+            return;
+        }
     }
 
     CodeGenerator generator(program, info, options, output);
